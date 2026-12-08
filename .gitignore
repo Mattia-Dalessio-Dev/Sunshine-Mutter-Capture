@@ -1,0 +1,12 @@
+/workspace/
+/build/
+/diagnostics/
+__pycache__/
+*.pyc
+*.log
+*.bak
+*.bak.*
+*.pem
+*.key
+.env
+.env.*

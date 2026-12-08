@@ -1,0 +1,312 @@
+diff --git a/cmake/compile_definitions/linux.cmake b/cmake/compile_definitions/linux.cmake
+index 485e419..8eb8dc9 100644
+--- a/cmake/compile_definitions/linux.cmake
++++ b/cmake/compile_definitions/linux.cmake
+@@ -252,7 +252,7 @@ if(GIO_FOUND)
+ endif()
+ 
+ # Pipewire
+-if(${SUNSHINE_ENABLE_KWIN} OR ${SUNSHINE_ENABLE_PORTAL})
++if(SUNSHINE_ENABLE_KWIN OR SUNSHINE_ENABLE_PORTAL OR SUNSHINE_ENABLE_MUTTER)
+     pkg_check_modules(PIPEWIRE libpipewire-0.3 REQUIRED)
+ else()
+     set(PIPEWIRE_FOUND OFF)
+@@ -264,6 +264,17 @@ if(PIPEWIRE_FOUND)
+             "${CMAKE_SOURCE_DIR}/src/platform/linux/pipewire.cpp")
+ endif()
+ 
++# Experimental native Mutter capture
++if(SUNSHINE_ENABLE_MUTTER)
++    if(NOT PIPEWIRE_FOUND OR NOT WAYLAND_FOUND)
++        message(FATAL_ERROR "Mutter capture requires PipeWire and Wayland")
++    endif()
++
++    add_compile_definitions(SUNSHINE_BUILD_MUTTER)
++    list(APPEND PLATFORM_TARGET_FILES
++            "${CMAKE_SOURCE_DIR}/src/platform/linux/muttergrab.cpp")
++endif()
++
+ # XDG portal
+ set(PORTAL_FOUND OFF)
+ if(PIPEWIRE_FOUND AND GIO_FOUND AND ${SUNSHINE_ENABLE_PORTAL})
+diff --git a/cmake/prep/options.cmake b/cmake/prep/options.cmake
+index a7f2e90..71f6e8a 100644
+--- a/cmake/prep/options.cmake
++++ b/cmake/prep/options.cmake
+@@ -74,6 +74,8 @@ elseif(UNIX)  # Linux
+             "Enable X11 grab if available." ON)
+     option(SUNSHINE_ENABLE_KWIN
+             "Enable KWin ScreenCast grab if available" ON)
++    option(SUNSHINE_ENABLE_MUTTER
++            "Enable experimental native Mutter capture" OFF)
+     option(SUNSHINE_ENABLE_PORTAL
+             "Enable XDG portal grab if available" ON)
+ endif()
+diff --git a/src/platform/linux/misc.cpp b/src/platform/linux/misc.cpp
+index ca32309..b23631a 100644
+--- a/src/platform/linux/misc.cpp
++++ b/src/platform/linux/misc.cpp
+@@ -1152,6 +1152,9 @@ namespace platf {
+ #endif
+ #ifdef SUNSHINE_BUILD_PORTAL
+       PORTAL,  ///< XDG PORTAL
++#endif
++#ifdef SUNSHINE_BUILD_MUTTER
++      MUTTER,
+ #endif
+       MAX_FLAGS  ///< The maximum number of flags
+     };
+@@ -1213,6 +1216,15 @@ namespace platf {
+   }
+ #endif
+ 
++#ifdef SUNSHINE_BUILD_MUTTER
++  std::vector<std::string> mutter_display_names();
++  std::shared_ptr<display_t> mutter_display(
++    mem_type_e hwdevice_type,
++    const std::string &display_name,
++    const video::config_t &config
++  );
++#endif
++
+ #ifdef SUNSHINE_BUILD_PORTAL
+   std::vector<std::string> portal_display_names();
+   std::shared_ptr<display_t> portal_display(mem_type_e hwdevice_type, const std::string &display_name, const video::config_t &config);
+@@ -1263,6 +1275,11 @@ namespace platf {
+       return portal_display_names();
+     }
+ #endif
++#ifdef SUNSHINE_BUILD_MUTTER
++    if (sources[source::MUTTER]) {
++      return mutter_display_names();
++    }
++#endif
+ #ifdef SUNSHINE_BUILD_KWIN
+     if (sources[source::KWIN]) {
+       return kwin_display_names();
+@@ -1330,6 +1347,11 @@ namespace platf {
+       return portal_display(hwdevice_type, display_name, config);
+     }
+ #endif
++#ifdef SUNSHINE_BUILD_MUTTER
++    if (sources[source::MUTTER]) {
++      return mutter_display(hwdevice_type, display_name, config);
++    }
++#endif
+ #ifdef SUNSHINE_BUILD_KWIN
+     if (sources[source::KWIN]) {
+       BOOST_LOG(info) << "Screencasting with KWin ScreenCast"sv;
+@@ -1405,6 +1427,13 @@ namespace platf {
+     }
+ #endif
+ 
++#ifdef SUNSHINE_BUILD_MUTTER
++    if (config::video.capture == "mutter" &&
++        !mutter_display_names().empty()) {
++      sources[source::MUTTER] = true;
++    }
++#endif
++
+     if (sources.none()) {
+       BOOST_LOG(error) << "Unable to initialize capture method"sv;
+       return nullptr;
+diff --git a/src/platform/linux/muttergrab.cpp b/src/platform/linux/muttergrab.cpp
+new file mode 100644
+index 0000000..6d682c1
+--- /dev/null
++++ b/src/platform/linux/muttergrab.cpp
+@@ -0,0 +1,136 @@
++#include <charconv>
++#include <cstdlib>
++#include <string_view>
++
++#include "pipewire.cpp"
++
++namespace mutter_capture {
++
++  constexpr char display_id[] = "MutterVirtualTest";
++
++  static std::optional<uint64_t> authorized_serial() {
++    const char *value =
++      std::getenv("SUNSHINE_MUTTER_TEST_SERIAL");
++
++    if (!value) {
++      return std::nullopt;
++    }
++
++    const std::string_view input(value);
++    uint64_t serial = 0;
++
++    auto result = std::from_chars(
++      input.data(),
++      input.data() + input.size(),
++      serial
++    );
++
++    if (result.ec != std::errc {} ||
++        result.ptr != input.data() + input.size() ||
++        serial == 0 ||
++        (serial & SPA_ID_INVALID) == SPA_ID_INVALID) {
++      return std::nullopt;
++    }
++
++    return serial;
++  }
++
++  class display_t : public pipewire::pipewire_display_t {
++  public:
++    int configure_stream(
++      const std::string &name,
++      int &fd,
++      uint32_t &node,
++      uint64_t &serial
++    ) override {
++      const auto target = authorized_serial();
++
++      if (!target || name != display_id) {
++        return -1;
++      }
++
++      fd = -1;
++      node = PW_ID_ANY;
++      serial = *target;
++
++      pipewire.set_strict_target(true);
++
++      width = 1280;
++      height = 720;
++      offset_x = 0;
++      offset_y = 0;
++
++      BOOST_LOG(info)
++        << "[muttergrab] Explicit virtual capture target: "
++        << serial;
++
++      return 0;
++    }
++
++    // Temporary geometry for local encoder validation.
++    // Not yet intended for remote absolute input.
++    void verify_and_update_display_parameters() override {
++      logical_width = width;
++      logical_height = height;
++      env_width = width;
++      env_height = height;
++      env_logical_width = width;
++      env_logical_height = height;
++    }
++
++    bool check_stream_dead(
++      platf::capture_e &status
++    ) override {
++      BOOST_LOG(warning)
++        << "[muttergrab] Virtual capture stream ended";
++
++      status = platf::capture_e::error;
++      return true;
++    }
++
++    bool initialize(
++      platf::mem_type_e type,
++      const std::string &name,
++      const video::config_t &config
++    ) {
++      if (init(type, name, config) != 0) {
++        return false;
++      }
++
++      return shared_state &&
++        shared_state->negotiated_width.load() == 1280 &&
++        shared_state->negotiated_height.load() == 720;
++    }
++  };
++}
++
++namespace platf {
++
++  std::vector<std::string> mutter_display_names() {
++    if (!mutter_capture::authorized_serial()) {
++      return {};
++    }
++
++    return {mutter_capture::display_id};
++  }
++
++  std::shared_ptr<display_t> mutter_display(
++    mem_type_e type,
++    const std::string &name,
++    const video::config_t &config
++  ) {
++    if (!pipewire::pipewire_display_t::
++          init_pipewire_and_check_hwdevice_type(type)) {
++      return nullptr;
++    }
++
++    auto display =
++      std::make_shared<mutter_capture::display_t>();
++
++    if (!display->initialize(type, name, config)) {
++      return nullptr;
++    }
++
++    return display;
++  }
++}
+diff --git a/src/platform/linux/pipewire.cpp b/src/platform/linux/pipewire.cpp
+index 6cfb0a0..ac5ff8b 100644
+--- a/src/platform/linux/pipewire.cpp
++++ b/src/platform/linux/pipewire.cpp
+@@ -325,6 +325,22 @@ namespace pipewire {
+ 
+         struct pw_properties *props = pw_properties_new(PW_KEY_MEDIA_TYPE, "Video", PW_KEY_MEDIA_CATEGORY, "Capture", PW_KEY_MEDIA_ROLE, "Screen", nullptr);
+ 
++        if (strict_target_) {
++          if (!SUNSHINE_USE_PIPEWIRE_OBJECT_SERIAL ||
++              (object_serial & SPA_ID_INVALID) == SPA_ID_INVALID) {
++            pw_properties_free(props);
++            pw_thread_loop_unlock(loop);
++            return -1;
++          }
++
++          pw_properties_setf(
++            props, PW_KEY_TARGET_OBJECT, "%" PRIu64, object_serial
++          );
++          pw_properties_set(props, "node.dont-fallback", "true");
++          pw_properties_set(props, "node.dont-reconnect", "true");
++          pw_properties_set(props, "node.dont-move", "true");
++        }
++
+         BOOST_LOG(debug) << "[pipewire] Create PW stream"sv;
+         stream_data.stream = pw_stream_new(core, "Sunshine Video Capture", props);
+         pw_stream_add_listener(stream_data.stream, &stream_data.stream_listener, &stream_events, &stream_data);
+@@ -369,6 +385,11 @@ namespace pipewire {
+         } else {
+           result = -1;  // Mark failed so we try to connect via node id
+         }
++        if (strict_target_ && result < 0) {
++          pw_thread_loop_unlock(loop);
++          return result;
++        }
++
+         // Connection via legacy (and deprecated) pipewire node id
+         if (result < 0) {
+           BOOST_LOG(debug) << "[pipewire] Connect PW stream - fd: "sv << fd << " node: "sv << node;
+@@ -486,6 +507,10 @@ namespace pipewire {
+      *
+      * @param negotiate_maxframerate Negotiate maxframerate.
+      */
++    void set_strict_target(bool enabled) {
++      strict_target_ = enabled;
++    }
++
+     void set_negotiate_maxframerate(bool negotiate_maxframerate) {
+       negotiate_maxframerate_ = negotiate_maxframerate;
+     }
+@@ -499,6 +524,7 @@ namespace pipewire {
+     int fd;
+     uint32_t node;
+     uint64_t object_serial;
++    bool strict_target_ = false;
+     bool negotiate_maxframerate_ = true;
+ 
+     struct spa_pod *build_format_parameter(struct spa_pod_builder *b, uint32_t width, uint32_t height, AVRational target_framerate, int32_t format, uint64_t *modifiers, int n_modifiers) {
